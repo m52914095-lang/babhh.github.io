@@ -1,0 +1,299 @@
+# ═══════════════════════════════════════════════════════════════════════════
+# DETECTIVE CONAN COMPLETE PIPELINE - GitHub Actions Workflow
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# DOWNLOADS EVERYTHING DETECTIVE CONAN:
+#   - 28 Movies (The Time-Bombed Skyscraper through One-Eyed Wish)
+#   - 12 OVAs
+#   - 13 Specials (Lupin crossovers, Episode One, etc.)
+#   - 1199+ TV Episodes (batch downloads by era)
+#
+# FOR EACH ENTRY:
+#   - Original quality matching release year (DVD/480p/720p/1080p)
+#   - 1080p Remastered (from fabrebatalla18 where available, RAW)
+#   - Movies get subtitles in BOTH original and remastered
+#   - High quality versions for newer movies (4K where available)
+#
+# PROCESSING:
+#   1. Cleans up runner disk (~40GB freed)
+#   2. Installs aria2c + ffmpeg + python dependencies
+#   3. Searches nyaa.si for each media entry
+#   4. Picks torrent with most seeds
+#   5. Downloads via aria2c (skips if stalled 0B/s for 60s)
+#   6. Splits files >50GB into chunks
+#   7. Creates soft-sub MKV (remux) + hard-sub MKV (burn-in)
+#   8. Renames: Detective Conan Type(Number) Quality SubType
+#   9. Uploads to StreamP2P via API
+#
+# USAGE:
+#   Go to Actions tab -> "Detective Conan Pipeline" -> Run workflow
+#   Set your options and click Run
+#
+# NAMING SCHEME:
+#   Detective Conan Movie M01 Remastered SS
+#   Detective Conan Movie M01 Original HS
+#   Detective Conan TV EP001-200 Original SS
+#   Detective Conan OVA OVA01 Original SS
+#   Detective Conan Special SP01 Remastered HS
+# ═══════════════════════════════════════════════════════════════════════════
+
+name: Detective Conan Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_remastered:
+        description: 'Skip 1080p remastered versions, only get original quality'
+        required: false
+        type: boolean
+        default: false
+      skip_original:
+        description: 'Skip original quality, only get 1080p remastered'
+        required: false
+        type: boolean
+        default: false
+      media_type:
+        description: 'Only process this media type (empty = everything)'
+        required: false
+        type: choice
+        options:
+          - ''
+          - Movie
+          - TV
+          - OVA
+          - Special
+        default: ''
+      start_movie:
+        description: 'Start from movie number (e.g. 20 to skip 1-19)'
+        required: false
+        type: string
+        default: '1'
+      start_tv:
+        description: 'Start from TV episode number (e.g. 900 to skip earlier)'
+        required: false
+        type: string
+        default: '1'
+      dry_run:
+        description: 'Search & plan only (no actual downloads)'
+        required: false
+        type: boolean
+        default: false
+      skip_upload:
+        description: 'Skip StreamP2P upload (download & process only)'
+        required: false
+        type: boolean
+        default: false
+      max_torrent_size_gb:
+        description: 'Split torrents larger than this (GB)'
+        required: false
+        type: string
+        default: '50'
+      stall_timeout:
+        description: 'Skip download after stalled this many seconds'
+        required: false
+        type: string
+        default: '60'
+
+env:
+  STREAMP2P_API_KEY: "a7165e18e69dc32127258688"
+  STREAMP2P_API_BASE: "https://api.streamp2p.com"
+  PYTHON_VERSION: '3.11'
+  DOWNLOAD_DIR: /tmp/conan_downloads
+  OUTPUT_DIR: /tmp/conan_output
+
+jobs:
+  conan-pipeline:
+    name: Detective Conan Pipeline
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      # ════════════════════════════════════════════════════════════
+      # STEP 0: FREE DISK SPACE
+      # ════════════════════════════════════════════════════════════
+
+      - name: Free disk space (aggressive cleanup)
+        run: |
+          echo "=== Disk before cleanup ==="
+          df -h / | tail -1
+
+          sudo rm -rf /usr/local/lib/android 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet 2>/dev/null || true
+          sudo rm -rf /opt/ghc 2>/dev/null || true
+          sudo rm -rf ~/.ghcup 2>/dev/null || true
+          sudo rm -rf ~/.rustup 2>/dev/null || true
+          sudo rm -rf ~/.cargo 2>/dev/null || true
+          sudo rm -rf /usr/local/go 2>/dev/null || true
+          sudo rm -rf ~/go 2>/dev/null || true
+          sudo rm -rf /usr/share/swift 2>/dev/null || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+          sudo rm -rf /var/lib/docker 2>/dev/null || true
+          sudo rm -rf /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          sudo rm -rf ~/.cache/pip 2>/dev/null || true
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          sudo journalctl --rotate
+          sudo journalctl --vacuum-time=1d 2>/dev/null || true
+          sudo rm -rf /var/log/*.gz 2>/dev/null || true
+          sudo rm -rf /var/log/apt/* 2>/dev/null || true
+          sudo rm -rf /var/log/unattended-upgrades/* 2>/dev/null || true
+          sudo rm -rf ~/.cache 2>/dev/null || true
+          sudo rm -rf /tmp/* 2>/dev/null || true
+          sudo rm -rf /opt/az 2>/dev/null || true
+          sudo rm -rf /opt/microsoft/powershell 2>/dev/null || true
+
+          echo "=== Disk after cleanup ==="
+          df -h / | tail -1
+
+      - name: Create 16GB swap file
+        run: |
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          swapon --show
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 1: CHECKOUT & SETUP
+      # ════════════════════════════════════════════════════════════
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 2: INSTALL DEPENDENCIES
+      # ════════════════════════════════════════════════════════════
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            aria2 \
+            ffmpeg \
+            p7zip-full \
+            file \
+            jq \
+            curl
+
+          echo "=== Installed ==="
+          aria2c --version | head -1
+          ffmpeg -version | head -1
+
+          mkdir -p "${{ env.DOWNLOAD_DIR }}"
+          mkdir -p "${{ env.OUTPUT_DIR }}"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip --quiet
+          pip install --quiet --no-cache-dir \
+            requests \
+            beautifulsoup4 \
+            lxml
+          pip list --format=columns | grep -iE "requests|beautifulsoup|lxml"
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 3: RUN DETECTIVE CONAN PIPELINE
+      # ════════════════════════════════════════════════════════════
+
+      - name: Run Detective Conan Pipeline
+        env:
+          STREAMP2P_API_KEY: ${{ env.STREAMP2P_API_KEY }}
+        run: |
+          echo "=========================================="
+          echo "  DETECTIVE CONAN COMPLETE PIPELINE"
+          echo "  28 Movies | 12 OVAs | 13 Specials"
+          echo "  1199+ TV Episodes"
+          echo "=========================================="
+
+          # Build command
+          ARGS="--download-dir ${{ env.DOWNLOAD_DIR }}"
+          ARGS="$ARGS --output-dir ${{ env.OUTPUT_DIR }}"
+          ARGS="$ARGS --max-size ${{ github.event.inputs.max_torrent_size_gb }}"
+          ARGS="$ARGS --stall-timeout ${{ github.event.inputs.stall_timeout }}"
+          ARGS="$ARGS --start-movie ${{ github.event.inputs.start_movie }}"
+          ARGS="$ARGS --start-tv ${{ github.event.inputs.start_tv }}"
+
+          if [ "${{ github.event.inputs.skip_remastered }}" = "true" ]; then
+            ARGS="$ARGS --skip-remastered"
+          fi
+
+          if [ "${{ github.event.inputs.skip_original }}" = "true" ]; then
+            ARGS="$ARGS --skip-original"
+          fi
+
+          if [ "${{ github.event.inputs.skip_upload }}" = "true" ]; then
+            ARGS="$ARGS --skip-upload"
+          fi
+
+          if [ -n "${{ github.event.inputs.media_type }}" ]; then
+            ARGS="$ARGS --type ${{ github.event.inputs.media_type }}"
+          fi
+
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+
+          echo "Command: python detective_conan_pipeline.py $ARGS"
+          echo ""
+
+          python detective_conan_pipeline.py $ARGS
+
+          echo ""
+          echo "=========================================="
+          echo "  PIPELINE COMPLETE"
+          echo "=========================================="
+
+          echo ""
+          echo "=== Output Files ==="
+          find "${{ env.OUTPUT_DIR }}" -type f \( -name "*.mkv" -o -name "*.json" \) | head -100 || true
+          echo ""
+          echo "=== Output Size ==="
+          du -sh "${{ env.OUTPUT_DIR }}" 2>/dev/null || echo "Empty"
+          echo ""
+          echo "=== Last 50 log lines ==="
+          tail -50 conan_pipeline.log 2>/dev/null || true
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 4: ARTIFACTS
+      # ════════════════════════════════════════════════════════════
+
+      - name: Upload pipeline results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conan-pipeline-results
+          path: |
+            ${{ env.OUTPUT_DIR }}/*.json
+            conan_pipeline.log
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload processed videos
+        uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: conan-processed-videos
+          path: ${{ env.OUTPUT_DIR }}/*.mkv
+          retention-days: 7
+          if-no-files-found: warn
+
+      # ════════════════════════════════════════════════════════════
+      # STEP 5: CLEANUP
+      # ════════════════════════════════════════════════════════════
+
+      - name: Final cleanup
+        if: always()
+        run: |
+          sudo pkill -9 aria2c 2>/dev/null || true
+          sudo rm -rf "${{ env.DOWNLOAD_DIR }}" 2>/dev/null || true
+          sudo rm -rf /tmp/* 2>/dev/null || true
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile 2>/dev/null || true
+          echo "Final disk:"
+          df -h / | tail -1
